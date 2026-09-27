@@ -19,6 +19,7 @@
         "account_internal_transfer",
         "l10n_latam_check",
         "account_ux",
+        "account_accountant_ux",
     ],
     "data": [
         "security/payment_security.xml",
