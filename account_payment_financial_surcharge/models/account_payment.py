@@ -28,9 +28,15 @@ class AccountPayment(models.Model):
     @api.depends("available_card_ids", "payment_type")
     def _compute_financing_plan(self):
         for rec in self:
-            if rec.card_id not in rec.available_card_ids:
+            if rec.card_id and rec.card_id not in rec.available_card_ids:
                 # reset card in case avaiable cards change (payment method change)
-                self.card_id = False
+                # the amount goes back to its net value first: with no plan the surcharge it
+                # already carries would be read as net and charged again by the next plan
+                net_amount = rec.net_amount
+                rec.card_id = False
+                rec.installment_id = False
+                if rec.state == "draft" and rec.currency_id.compare_amounts(net_amount, rec.amount) != 0:
+                    rec.amount = net_amount
 
     @api.depends("card_id.installment_ids")
     def _compute_installment(self):
@@ -43,7 +49,7 @@ class AccountPayment(models.Model):
     def _compute_net_amount(self):
         for rec in self:
             product = rec.company_id.product_surcharge_id
-            taxes = product.taxes_id.filtered(lambda t: t.company_id.id == rec.company_id.id)
+            taxes = product.taxes_id._filter_taxes_by_company(rec.company_id)
             net_amount = rec.amount / (rec.installment_id.surcharge_coefficient or 1)
 
             total_excluded = (
@@ -55,7 +61,6 @@ class AccountPayment(models.Model):
                 total_excluded, currency=rec.currency_id
             )["total_included"]
 
-            rec.financing_surcharge = total_included
             rec.net_amount = rec.amount + total_included
 
     @api.onchange("installment_id")
@@ -69,7 +74,7 @@ class AccountPayment(models.Model):
     def _inverse_net_amount(self):
         for rec in self:
             product = rec.company_id.product_surcharge_id
-            taxes = product.taxes_id.filtered(lambda t: t.company_id.id == rec.company_id.id)
+            taxes = product.taxes_id._filter_taxes_by_company(rec.company_id)
             amount = rec.net_amount * (rec.installment_id.surcharge_coefficient or 1) - rec.net_amount
             total_excluded = (
                 taxes.filtered(lambda x: not x.price_include)
@@ -115,7 +120,7 @@ class AccountPayment(models.Model):
             )
 
             if financing_surcharge_to_invoice > 0:
-                taxes = product.taxes_id.filtered(lambda t: t.company_id.id == rec.company_id.id)
+                taxes = product.taxes_id._filter_taxes_by_company(rec.company_id)
                 # If we are registering a payment of a draft invoice then we need to remove the invoice from the debts of the payment
                 # in order to be able to post/reconcile the payment (this is needed because in odoo 17 we are not able to reconcile
                 # draft account.move. only can reconcile posted ones)
