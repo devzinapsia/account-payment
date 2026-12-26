@@ -446,3 +446,54 @@ class TestAccountPaymentProReceiptbookUnitTest(AccountTestInvoicingCommon):
             sequence.number_next = 1
             receiptbooks.action_resync_sequence()
             self.assertEqual(sequence.number_next_actual, expected_next)
+
+    def test_skipped_canceled_payment_does_not_take_a_receipt_number(self):
+        """Posting a selection with a canceled payment numbers only the draft."""
+        vals = {
+            "amount": 100,
+            "payment_type": "inbound",
+            "partner_id": self.partner_ri.id,
+            "journal_id": self.company_bank_journal.id,
+            "date": self.today,
+            "company_id": self.company.id,
+            "receiptbook_id": self.receiptbook.id,
+        }
+        draft = self.env["account.payment"].create(vals)
+        canceled = self.env["account.payment"].create(vals)
+        canceled.action_cancel()
+        sequence = self.receiptbook.with_context(ir_sequence_date=self.today).sequence_id
+        number_next = sequence.number_next_actual
+
+        (draft | canceled).action_post()
+
+        sequence.invalidate_recordset(["number_next_actual"])
+        self.assertEqual(sequence.number_next_actual, number_next + 1)
+        self.assertEqual(canceled.state, "canceled")
+        self.assertIn(canceled.name, (False, "/"))
+
+    def test_register_wizard_batch_takes_receiptbook_number(self):
+        """Paying invoices of different partners from the wizard numbers each move with the receiptbook."""
+        invoices = self.init_invoice("out_invoice", partner=self.partner_a, amounts=[100], post=True)
+        invoices |= self.init_invoice("out_invoice", partner=self.partner_b, amounts=[200], post=True)
+        sequence = self.receiptbook.with_context(ir_sequence_date=self.today).sequence_id
+        # The journal has no receipt with the receiptbook's next number, so falling back to it shows.
+        sequence.number_next = 20
+        prefix = "%s %s" % (self.receiptbook.document_type_id.doc_code_prefix, self.receiptbook.prefix)
+
+        payments = (
+            self.env["account.payment.register"]
+            .with_context(active_model="account.move", active_ids=invoices.ids)
+            .create({"journal_id": self.company_bank_journal.id, "group_payment": False})
+            ._create_payments()
+        )
+
+        self.assertEqual(len(payments), 2)
+        self.assertEqual(
+            sorted(payments.mapped("name")),
+            ["%s%s" % (prefix, str(number).zfill(8)) for number in (20, 21)],
+        )
+        for payment in payments:
+            self.assertEqual(payment.move_id.name, payment.name)
+            self.assertEqual(payment.move_id.l10n_latam_document_type_id, self.receiptbook.document_type_id)
+        sequence.invalidate_recordset(["number_next_actual"])
+        self.assertEqual(sequence.number_next_actual, 22)

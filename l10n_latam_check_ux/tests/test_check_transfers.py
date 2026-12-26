@@ -129,17 +129,18 @@ class TestL10nLatamCheckUxTransfers(AccountTestInvoicingCommon):
             }
         )
 
-    def _create_third_party_check(self, journal, check_number):
+    def _create_third_party_check(self, journal, check_number, partner=None, currency=None, payment_date=None):
         payment = self.env["account.payment"].create(
             {
-                "partner_id": self.partner_a.id,
+                "partner_id": (partner or self.partner_a).id,
                 "payment_type": "inbound",
                 "journal_id": journal.id,
+                "currency_id": (currency or journal.company_id.currency_id).id,
                 "l10n_latam_new_check_ids": [
                     Command.create(
                         {
                             "name": check_number,
-                            "payment_date": fields.Date.add(fields.Date.today(), months=1),
+                            "payment_date": payment_date or fields.Date.add(fields.Date.today(), months=1),
                             "amount": 100.0,
                         }
                     )
@@ -190,16 +191,7 @@ class TestL10nLatamCheckUxTransfers(AccountTestInvoicingCommon):
         Las operaciones de la sucursal de origen tienen que seguir visibles en el historial del
         cheque después de transferirlo a un diario de la compañía padre.
         """
-        branch = self.env["res.company"].create({"name": "Branch", "parent_id": self.company.id})
-        # the branch shares the parent chart of accounts, but the company dependent properties of
-        # the partner have to be set for it so the receipt can be posted
-        self.partner_a.with_company(branch).write(
-            {
-                "property_account_receivable_id": self.company_data["default_account_receivable"].id,
-                "property_account_payable_id": self.company_data["default_account_payable"].id,
-            }
-        )
-        branch.transfer_account_id = self.company.transfer_account_id
+        branch = self._create_branch()
         self.assertTrue(branch.transfer_account_id, "An internal transfer account is required to run this test")
         branch_journal = self._create_check_journal("Branch Third Party Checks", "BTPC", company=branch)
         check = self._create_third_party_check(branch_journal, "UX-BRANCH-0001")
@@ -231,6 +223,40 @@ class TestL10nLatamCheckUxTransfers(AccountTestInvoicingCommon):
 
         visible_operations = self.env["account.payment"].browse(check.button_open_check_operations()["domain"][0][2])
         self.assertEqual(visible_operations, receipt | check.operation_ids)
+
+    def test_canceled_branch_transfer_returns_the_check_to_the_branch(self):
+        """Cancelar la transferencia de la sucursal a la compañía padre devuelve el cheque a la
+        sucursal: su diario y su compañía."""
+        branch = self._create_branch()
+        branch_journal = self._create_check_journal("Branch Third Party Checks", "BTPC", company=branch)
+        check = self._create_third_party_check(branch_journal, "UX-BRANCH-0002")
+        transfer = self.env["account.payment"].create(
+            {
+                "partner_id": branch.partner_id.id,
+                "payment_type": "outbound",
+                "is_internal_transfer": True,
+                "journal_id": branch_journal.id,
+                "destination_company_id": self.company.id,
+                "destination_journal_id": self.third_party_check_journal.id,
+                "payment_method_line_id": branch_journal._get_available_payment_method_lines("outbound")
+                .filtered(lambda x: x.code == "out_third_party_checks")[:1]
+                .id,
+                "l10n_latam_move_check_ids": [Command.set(check.ids)],
+                "amount": 100.0,
+            }
+        )
+        transfer.action_post()
+        with self.subTest("transferido, el cheque es de la compañía padre"):
+            self.assertEqual(check.company_id, self.company)
+
+        # the inbound leg is the last operation of the check, so the transfer is undone from there
+        paired = transfer.paired_internal_transfer_payment_id
+        paired.action_draft()
+        paired.action_cancel()
+        self.assertEqual((transfer | paired).mapped("state"), ["canceled", "canceled"])
+        with self.subTest("cancelada la transferencia, vuelve a la sucursal"):
+            self.assertEqual(check.current_journal_id, branch_journal)
+            self.assertEqual(check.company_id, branch)
 
     def test_bank_rejection_receives_in_rejected_journal(self):
         check = self._create_third_party_check(self.third_party_check_journal, "UX-REJ-0001")
@@ -345,3 +371,140 @@ class TestL10nLatamCheckUxTransfers(AccountTestInvoicingCommon):
         self.assertEqual(wizard.company_id, self.company)
         with self.assertRaisesRegex(UserError, "belongs to"):
             wizard.action_confirm()
+
+    # ------------------------------------------------------------------
+    # third party checks on hand in the credit limit
+    # ------------------------------------------------------------------
+    def _set_check_credit(self, value):
+        self.env["ir.config_parameter"].sudo().set_param("l10n_latam_check_ux.add_check_credit", value)
+        # the computes reading it (e.g. the credit taken of sale_exception_credit_limit) are not stored
+        self.env.invalidate_all()
+
+    def _checks_credit(self, partner=None, company=None):
+        return (partner or self.partner_a)._get_on_hand_checks_credit(company or self.company)
+
+    def test_credit_limit_warning_includes_checks_on_hand(self):
+        """Checks on hand go into the credit limit warning, never into ``credit``.
+
+        Receiving the check settles the debt in the books, so ``credit`` goes down; it is the
+        accounting debt and has to match the partner ledger. The checks are added back on top of
+        it only when building the warning, and only with the global setting on.
+        """
+        self.company.account_use_credit_limit = True
+        # with sale_exception_credit_limit installed only this group can set a credit limit
+        if credit_config := self.env.ref("sale_exception_credit_limit.credit_config", raise_if_not_found=False):
+            self.env.user.write({"group_ids": [Command.link(credit_config.id)]})
+        self._create_third_party_check(self.third_party_check_journal, "UX-CREDIT-0010")
+        # already due but still on hand: the money is not in the bank yet, it adds up too
+        self._create_third_party_check(self.third_party_check_journal, "UX-CREDIT-0011", payment_date=self.today)
+        invoice = self.init_invoice("out_invoice", partner=self.partner_a, amounts=[10.0])
+        partner = self.partner_a.with_company(self.company)
+        credit = partner.credit
+        # the invoice alone fits in the limit, the invoice plus the checks on hand do not
+        partner.credit_limit = credit + invoice.amount_total + 150.0
+
+        self._set_check_credit(False)
+        invoice.invalidate_recordset(["partner_credit_warning"])
+        self.assertFalse(invoice.partner_credit_warning, "Without the setting the checks are ignored")
+        self.assertEqual(self._checks_credit(), 0.0)
+
+        self._set_check_credit(True)
+        invoice.invalidate_recordset(["partner_credit_warning"])
+        self.assertEqual(self._checks_credit(), 200.0, "Due or not, both checks are on hand")
+        self.assertIn("checks on hand", invoice.partner_credit_warning)
+        partner.invalidate_recordset(["credit"])
+        self.assertEqual(partner.credit, credit, "Checks never touch the accounting debt")
+
+    def test_check_credit_leaves_out_delivered_checks(self):
+        """A deposited check is not on hand anymore."""
+        self._set_check_credit(True)
+        check = self._create_third_party_check(self.third_party_check_journal, "UX-CREDIT-0020")
+        self.assertEqual(self._checks_credit(), 100.0)
+
+        self.env["l10n_latam.payment.mass.transfer"].with_context(
+            active_model="l10n_latam.check",
+            active_ids=check.ids,
+        ).create({"destination_journal_id": self.company_bank_journal.id})._create_payments()
+        self.assertEqual(check.current_journal_id, self.company_bank_journal)
+        self.assertEqual(self._checks_credit(), 0.0)
+
+    def test_check_credit_of_contacts_goes_to_commercial_partner(self):
+        """The warning reads the commercial partner, so checks received from a contact add up there."""
+        self._set_check_credit(True)
+        contact = self.env["res.partner"].create({"name": "Contact", "parent_id": self.partner_a.id})
+        self._create_third_party_check(self.third_party_check_journal, "UX-CREDIT-0030", partner=contact)
+        self.assertEqual(self._checks_credit(), 100.0)
+
+    def test_check_credit_exempt_contact(self):
+        """A contact flagged as exempt keeps its checks out of the credit taken; the others still add up.
+
+        The flag is read on the commercial partner, so it also covers the checks of its contacts.
+        """
+        self._set_check_credit(True)
+        contact = self.env["res.partner"].create({"name": "Contact", "parent_id": self.partner_a.id})
+        self._create_third_party_check(self.third_party_check_journal, "UX-CREDIT-0050", partner=contact)
+        self._create_third_party_check(self.third_party_check_journal, "UX-CREDIT-0051", partner=self.partner_b)
+        self.assertEqual(self._checks_credit(), 100.0)
+
+        self.partner_a.l10n_latam_check_credit_exempt = True
+        self.assertEqual(self._checks_credit(), 0.0)
+        self.assertEqual(self._checks_credit(contact), 0.0, "The contact follows its commercial partner")
+        self.assertEqual(self._checks_credit(self.partner_b), 100.0, "Other partners are not affected")
+
+    def test_check_credit_in_foreign_currency(self):
+        """A check in another currency (e.g. USD checks) is converted to the company currency."""
+        self._set_check_credit(True)
+        self.env["res.currency.rate"].create(
+            {
+                "name": self.today,
+                "currency_id": self.eur_currency.id,
+                "company_id": self.company.id,
+                "rate": 1 / 1000.0,
+            }
+        )
+        self._create_third_party_check(self.third_party_check_journal, "UX-CREDIT-0040", currency=self.eur_currency)
+        self.assertAlmostEqual(self._checks_credit(), 100_000.0)
+
+    def test_partner_check_credit_includes_branch_checks(self):
+        """El crédito por cheques tiene que abarcar el árbol de compañías, como el de core.
+
+        `_credit_debit_get` de core agrega los apuntes con `child_of` sobre la raíz, así que
+        sumar los cheques de una sola compañía deja el total inconsistente: la casa central ve
+        las facturas de la sucursal pero no sus cheques.
+        """
+        self._set_check_credit(True)
+        branch = self._create_branch()
+        branch_journal = self._create_check_journal("Branch Third Party Checks", "BTPC1", company=branch)
+        self._create_third_party_check(branch_journal, "UX-CREDIT-0001")
+
+        self.assertEqual(self._checks_credit(company=self.company), 100.0)
+        self.assertEqual(self._checks_credit(company=branch), 100.0)
+
+    def test_mass_transfer_destination_domain_reaches_the_root_company(self):
+        """El dominio del diario destino se arma sobre la raíz, no sobre el padre inmediato.
+
+        Con una jerarquía de más de dos niveles, `parent_id` se queda en la compañía
+        intermedia y deja afuera del dominio a la casa central y a las otras ramas.
+        """
+        branch = self._create_branch()
+        sub_branch = self._create_branch(name="Sub branch", parent=branch)
+        sub_branch_journal = self._create_check_journal("Sub Branch Checks", "SBC", company=sub_branch)
+        check = self._create_third_party_check(sub_branch_journal, "UX-ROOT-0001")
+
+        wizard = (
+            self.env["l10n_latam.payment.mass.transfer"]
+            .with_context(active_model="l10n_latam.check", active_ids=check.ids)
+            .create({})
+        )
+
+        self.assertEqual(wizard.main_company_id, self.company)
+
+    def test_mass_transfer_view_exposes_the_fields_of_the_destination_domain(self):
+        """El desplegable del diario destino queda vacío si la vista no trae `main_company_id`.
+
+        El dominio de `destination_journal_id` lo lee, y el cliente web evalúa los dominios solo
+        con los campos que la vista carga: sin el campo, `main_company_id` es False, el `child_of`
+        no matchea ninguna compañía y el usuario no puede elegir ningún diario.
+        """
+        view = self.env["l10n_latam.payment.mass.transfer"].get_view()
+        self.assertIn("main_company_id", view["models"]["l10n_latam.payment.mass.transfer"])
